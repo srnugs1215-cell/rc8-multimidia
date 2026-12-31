@@ -1,0 +1,237 @@
+name: Gerar Marim V12-RC8 - Instalador e Portatil
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Preparar Rust
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Conferir e extrair V12-RC8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = 'F8CEE88E6A7C2F1DEE35B5137F2FAE68AA931101E06ADAEEA55EA012C8AA2699'
+          $actual = (Get-FileHash -LiteralPath 'Marim-V12-RC8-LavaOrange.zip' -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw 'ZIP incorreto. Envie exatamente o arquivo V12-RC8 Lava Orange.' }
+          Expand-Archive -LiteralPath Marim-V12-RC8-LavaOrange.zip -DestinationPath fonte -Force
+          if ((Get-Content 'fonte/ui/index.html' -Raw) -notmatch 'MARIM OS') { throw 'Interface Marim ausente.' }
+          if (!(Test-Path 'fonte/ui/src/marim-os/lava.css')) { throw 'Tema Lava Orange ausente.' }
+      - name: Compilar aplicativo, DLL e instalador
+        shell: pwsh
+        working-directory: fonte
+        env:
+          MARIM_UPDATE_PUBKEY: ${{ vars.MARIM_UPDATE_PUBKEY }}
+          MARIM_UPDATE_ENDPOINT: ${{ vars.MARIM_UPDATE_ENDPOINT }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Content Cargo.toml -Raw) -notmatch '(?m)^version\s*=\s*"2\.4\.24"') { throw 'Envie o ZIP correto da V12-RC8 antes de executar.' }
+          $env:CI = 'true'
+          $env:TAURI_APP_PATH = Join-Path $PWD 'app'
+          $env:TAURI_FRONTEND_PATH = $PWD.Path
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          $env:MARIM_SIGNED_UPDATER = '0'
+          # Evita baixar o WebView2 offline durante a compilacao.
+          $configPath = 'app/tauri.release.conf.json'
+          $cfg = Get-Content $configPath -Raw | ConvertFrom-Json -AsHashtable
+          $cfg.bundle.windows.webviewInstallMode = @{ type = 'downloadBootstrapper'; silent = $true }
+          $cfg | ConvertTo-Json -Depth 40 | Set-Content $configPath -Encoding utf8
+          if ($env:MARIM_UPDATE_PUBKEY -and $env:MARIM_UPDATE_ENDPOINT -and $env:TAURI_SIGNING_PRIVATE_KEY) {
+            if ($env:MARIM_UPDATE_ENDPOINT -notmatch '^https://github\.com/[^/]+/[^/]+/releases/(latest/download|download/[^/]+)/latest\.json$') { throw 'URL de atualizacao Marim invalida.' }
+            $configPath = 'app/tauri.release.conf.json'
+            $cfg = Get-Content $configPath -Raw | ConvertFrom-Json -AsHashtable
+            $cfg.bundle.createUpdaterArtifacts = $true
+            $cfg.plugins = @{ updater = @{ pubkey = $env:MARIM_UPDATE_PUBKEY; endpoints = @($env:MARIM_UPDATE_ENDPOINT); requireSignedVersion = $true; windows = @{installMode='passive'} } }
+            $cfg | ConvertTo-Json -Depth 40 | Set-Content $configPath -Encoding utf8
+            $env:MARIM_SIGNED_UPDATER = '1'
+          } else {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
+          npm.cmd ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd --prefix ui ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test ui/tests/marim-v11.test.mjs ui/tests/marim-logistics.test.mjs ui/tests/marim-gps.test.mjs ui/tests/marim-input.test.mjs ui/tests/marim-fleet-telemetry.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd --prefix ui run test -- src/shared/marimWarnings.test.ts src/cabin/maps/seaTiles.test.ts src/cabin/maps/style.test.ts src/cabin/maps/mapView.test.ts src/cabin/wallpapers.test.ts src/cabin/state/appearance.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm.cmd --prefix ui run build:release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content 'ui/dist/index.html' -Raw) -notmatch 'MARIM OS') { throw 'Build da interface incorreto.' }
+          cargo test --locked -p westplay-setup --lib marim_multipart_map_includes_uncategorized_dependencies_in_order
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p westplay-setup --lib marim_controls::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p westplay-host --lib marim_input::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release -p westplay-plugin -p westplay-probe -p westplay-maps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $PWD 'node_modules\.bin\tauri.cmd') build --ci --config (Join-Path $PWD 'app\tauri.release.conf.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Montar instalador Marim V12-RC8
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(Get-ChildItem 'fonte/target/release/bundle/nsis' -Filter '*.exe' -File)
+          if ($files.Count -ne 1) { throw 'Instalador NSIS nao localizado ou ambiguo.' }
+          New-Item -ItemType Directory -Path 'Marim-V12-RC8-Installer' -Force | Out-Null
+          Copy-Item $files[0].FullName 'Marim-V12-RC8-Installer/MarimOS-Setup.exe'
+          $signature = $files[0].FullName + '.sig'
+          if (Test-Path -LiteralPath $signature) { Copy-Item -LiteralPath $signature -Destination 'Marim-V12-RC8-Installer/MarimOS-Setup.exe.sig' }
+          Copy-Item 'fonte/app/tauri.release.conf.json' 'Marim-V12-RC8-Installer/release-build-config.json'
+          Copy-Item 'Marim-V12-RC8-LavaOrange.zip' 'Marim-V12-RC8-Installer/'
+          Copy-Item '.github/workflows/gerar-marim-v12rc8.yml' 'Marim-V12-RC8-Installer/'
+          Copy-Item 'fonte/LICENSE' 'Marim-V12-RC8-Installer/LICENSE.txt'
+          Copy-Item 'fonte/MARIM.md' 'Marim-V12-RC8-Installer/'
+          Get-FileHash 'Marim-V12-RC8-Installer/MarimOS-Setup.exe' -Algorithm SHA256
+      - name: Disponibilizar instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: Marim-V12-RC8-Installer
+          path: Marim-V12-RC8-Installer/
+          if-no-files-found: error
+          compression-level: 0
+      - name: Montar pacote portatil
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $PWD 'Marim-V12-RC8-LavaOrange-Portable'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          foreach ($f in @('westplay.exe','westplay.dll','westplay-probe.exe','westplay-maps.exe')) {
+            $p = Join-Path $PWD "fonte\target\release\$f"
+            if (!(Test-Path -LiteralPath $p -PathType Leaf)) { throw "Arquivo compilado ausente: $p" }
+            Copy-Item -LiteralPath $p -Destination $out
+          }
+          Copy-Item -LiteralPath 'fonte/ui/dist' -Destination (Join-Path $out 'ui') -Recurse
+          if (!(Test-Path -LiteralPath (Join-Path $out 'ui/cabin.html'))) { throw 'Interface da cabine ausente.' }
+          if ((Get-Content (Join-Path $out 'ui/index.html') -Raw) -notmatch 'MARIM OS') { throw 'Pacote sem interface Marim.' }
+          Copy-Item -LiteralPath 'fonte/LICENSE' -Destination (Join-Path $out 'LICENSE.txt')
+          foreach ($f in @('THIRD_PARTY_NOTICES.md','THIRD_PARTY_LICENSES.md','MARIM.md')) {
+            Copy-Item -LiteralPath (Join-Path 'fonte' $f) -Destination $out
+          }
+          New-Item -ItemType Directory -Path (Join-Path $out 'fonte') -Force | Out-Null
+          Copy-Item -LiteralPath 'Marim-V12-RC8-LavaOrange.zip' -Destination (Join-Path $out 'fonte')
+          Copy-Item -LiteralPath '.github/workflows/gerar-marim-v12rc8.yml' -Destination (Join-Path $out 'fonte')
+          $launcher = @'
+          @echo off
+          setlocal EnableExtensions DisableDelayedExpansion
+          cd /d "%~dp0"
+          title MARIM V12-RC8 - Portable Gaming
+          color 06
+          echo ==========================================
+          echo     MARIM V12-RC8 - PORTABLE GAMING
+          echo ==========================================
+          for %%F in (westplay.exe westplay.dll westplay-probe.exe westplay-maps.exe ui\cabin.html) do (
+            if not exist "%%F" (
+              echo [ERRO] Arquivo ausente: %%F
+              echo Extraia o pacote inteiro antes de abrir.
+              goto fail
+            )
+          )
+          tasklist /FI "IMAGENAME eq eurotrucks2.exe" /NH 2>nul | findstr /i /c:"eurotrucks2.exe" >nul
+          if not errorlevel 1 (
+            echo Feche o ETS2 antes de configurar o plugin.
+            goto fail
+          )
+          tasklist /FI "IMAGENAME eq westplay.exe" /NH 2>nul | findstr /i /c:"westplay.exe" >nul
+          if not errorlevel 1 (
+            echo Feche a Marim ou o WestPlay que ja esta aberto e execute este BAT novamente.
+            goto fail
+          )
+          start "" /d "%~dp0" "%~dp0westplay.exe"
+          echo.
+          echo 1. Na Marim, abra Instalacao.
+          echo 2. Selecione o ETS2 e instale ou atualize o plugin.
+          echo 3. Aguarde a preparacao do mod/mapa, quando solicitada.
+          echo 4. Volte a esta janela.
+          echo Se a interface travar, nao continue: envie o app.log.
+          choice /C CS /N /M "[C] Continuar depois da configuracao  [S] Sair: "
+          if errorlevel 2 goto end
+          set "GAME=%ProgramFiles(x86)%\Steam\steamapps\common\Euro Truck Simulator 2"
+          if exist "%GAME%\bin\win_x64\eurotrucks2.exe" goto verify
+          set "STEAM="
+          for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Valve\Steam" /v SteamPath 2^>nul ^| findstr /i "SteamPath"') do set "STEAM=%%B"
+          if not defined STEAM goto ask
+          set "GAME=%STEAM%\steamapps\common\Euro Truck Simulator 2"
+          if exist "%GAME%\bin\win_x64\eurotrucks2.exe" goto verify
+          :ask
+          echo Na Steam: ETS2 - Propriedades - Arquivos instalados - Explorar.
+          set "GAME="
+          set /p "GAME=Cole a pasta principal do ETS2 (Enter para sair): "
+          if not defined GAME goto end
+          set "GAME=%GAME:"=%"
+          if not exist "%GAME%\bin\win_x64\eurotrucks2.exe" (
+            echo Pasta incorreta.
+            goto ask
+          )
+          :verify
+          set "PLUG=%GAME%\bin\win_x64\plugins"
+          fc /b "%~dp0westplay.dll" "%PLUG%\westplay.dll" >nul 2>&1
+          if errorlevel 1 goto missing
+          fc /b "%~dp0westplay-probe.exe" "%PLUG%\westplay-probe.exe" >nul 2>&1
+          if errorlevel 1 goto missing
+          echo [OK] DLL e auxiliar instalados correspondem a esta versao.
+          echo A verificacao nao garante compatibilidade com a versao do jogo.
+          choice /C AS /N /M "[A] Abrir ETS2 pela Steam  [S] Sair: "
+          if errorlevel 2 goto end
+          start "" "steam://rungameid/227300"
+          echo Autorize o SDK se solicitado, entre no caminhao e ligue a ignicao.
+          echo Se necessario, instale o tablet compativel na oficina do jogo.
+          goto end
+          :missing
+          echo [ATENCAO] Plugin ausente ou diferente. Volte a Marim e instale/atualize.
+          choice /C RS /N /M "[R] Verificar novamente  [S] Sair: "
+          if errorlevel 2 goto end
+          goto verify
+          :fail
+          pause
+          exit /b 1
+          :end
+          pause
+          endlocal
+          exit /b 0
+          '@
+          [IO.File]::WriteAllText((Join-Path $out 'INICIAR-MARIM.bat'), ($launcher -replace "\r?\n", "`r`n") + "`r`n", [Text.Encoding]::ASCII)
+          $instructions = @'
+          MARIM V12-RC8 - PORTABLE GAMING (Lava Orange)
+          Versao de teste, Windows x64. Base WestPlay, GPL-3.0-or-later.
+
+          1. Extraia TODOS os arquivos em uma pasta gravavel.
+          2. Feche ETS2 e qualquer WestPlay/Marim em execucao.
+          3. Abra INICIAR-MARIM.bat e siga as instrucoes de instalacao do plugin na janela Marim.
+          4. Confirme a pasta do jogo. O BAT verifica a DLL e o auxiliar, depois inicia o ETS2 pela Steam.
+
+          Nao precisa de instalador Marim, Node.js, Rust ou Visual Studio. Requer Windows com Microsoft Edge WebView2 Runtime instalado e ETS2 compativel. VTC/Track requer Supabase configurado (fonte/cloud/LEIA-CLOUD.md no ZIP fonte). Falhas adicionais sao avisos, nao alteracoes de fisica. Se o canal assinado estiver ativo, atualizar instala a versao NSIS; nao use atualizar em uma pasta portatil. O BAT nao instala dependencias nem copia DLLs diretamente: a Marim instala o plugin e gera o mod/mapa pela sua integracao original. Pode solicitar permissao administrativa para a pasta do jogo.
+
+          A aplicacao ainda grava configuracoes e logs no Windows, e o plugin/mod no ETS2; portatil significa sem instalador, nao sem alteracoes no computador. Evite usar simultaneamente o WestPlay original, pois compartilha nomes e dados de configuracao.
+
+          Se houver falha de abertura, nao prossiga: envie app.log em Documentos\WestPlay\logs; para falhas no jogo, envie game.log.txt em Documentos\Euro Truck Simulator 2. O erro anterior de WebView2 nao foi comprovadamente corrigido. O suporte declarado no codigo para ETS2 1.61/1.62 nao equivale a validacao real. Outras versoes nao foram validadas.
+
+          Use modo janela sem bordas ou janela para testar o HUD e o espelho externo (experimentais). Ctrl+F5 alterna o espelho. O novo host e a DLL devem ser atualizados juntos. Confira as teclas importadas do ultimo perfil.
+
+          Os arquivos em fonte/ contem o codigo-fonte correspondente e workflow. Mantenha-os ao distribuir o pacote ou disponibilize o codigo correspondente conforme GPL. LICENSE.txt e avisos de terceiros acompanham o pacote.
+          '@
+          [IO.File]::WriteAllText((Join-Path $out 'LEIA-PRIMEIRO.txt'), $instructions, [Text.Encoding]::UTF8)
+          Get-ChildItem -LiteralPath $out -File | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize
+      - name: Disponibilizar pacote portatil
+        uses: actions/upload-artifact@v4
+        with:
+          name: Marim-V12-RC8-LavaOrange-Portable
+          path: Marim-V12-RC8-LavaOrange-Portable/
+          if-no-files-found: error
+          compression-level: 6
